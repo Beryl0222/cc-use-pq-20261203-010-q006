@@ -1,9 +1,9 @@
-
 import { guard, integer, tag, type Raster } from '../raster.js';
 import { maxArchiveBytes, readProfile } from '../codec/archive.js';
 import { decode } from '../codec/decode.js';
 import { encode } from '../codec/schedule.js';
 import { compare } from './quality.js';
+import { evidenceTable, support, type Calibration, type CalibrationRef, type Support } from './calibration.js';
 
 interface Limits {
   meanAbsoluteError:number;
@@ -25,6 +25,7 @@ export interface Trial {
   reasons:string[];
   weightedLoss:number|null;
   comparison:ReturnType<typeof compare>;
+  support?:{full:Support;regions:({id:string}&Support)[]};
 }
 
 const measure=['meanAbsoluteError','maxRegionError','gradientError'] as const;
@@ -38,7 +39,8 @@ function limits(raw:Partial<Limits>):Limits {
   return result;
 }
 
-function grade(raster:Raster,profile:NamedProfile,budget:number,bounds:Limits):Trial {
+function grade(raster:Raster,profile:NamedProfile,budget:number,bounds:Limits,
+  calibration:Calibration|null):Trial {
   const content=encode(raster,profile,budget);
   const recovered=decode(content.bytes);
   const comparison=compare(raster,recovered.raster);
@@ -57,6 +59,16 @@ function grade(raster:Raster,profile:NamedProfile,budget:number,bounds:Limits):T
     problems.push('相邻像素差超出容差');
   }
   let weighted=whole.meanAbsoluteError??0;
+  let supportInfo:Trial['support'];
+  if(calibration) {
+    const table=evidenceTable(calibration);
+    const full=support(recovered.raster,table);
+    const regions=comparison.regions.map((area,i)=>{
+      const space=raster.regions[i];
+      return {id:space.id,...support(recovered.raster,table,space)};
+    });
+    supportInfo={full,regions};
+  }
   for(const [i,area] of comparison.regions.entries()) {
     const space=raster.regions[i];
     if(area.pixels.paired===0) {
@@ -66,16 +78,34 @@ function grade(raster:Raster,profile:NamedProfile,budget:number,bounds:Limits):T
     if(area.pixels.maxError!>bounds.maxRegionError) {
       problems.push('重点区域最大误差超限 '+space.id);
     }
-    weighted+=space.weight*area.pixels.meanAbsoluteError!;
+    if(supportInfo) {
+      const local=supportInfo.regions[i];
+      const unsupported=local.pixels-local.measured;
+      if(unsupported>0) {
+        problems.push('重点区域标定支持不足 '+space.id+' '+local.measured+'/'+local.pixels);
+      }
+      // Unsupported pixels are charged at the agreed region tolerance, so a
+      // trial can never look better by leaving difficult points unmeasured.
+      const penalized=(area.pixels.meanAbsoluteError!*area.pixels.paired+
+        unsupported*bounds.maxRegionError)/local.pixels;
+      weighted+=space.weight*penalized;
+    } else {
+      weighted+=space.weight*area.pixels.meanAbsoluteError!;
+    }
   }
   return {name:profile.name,actualBytes:content.bytes.length,packetCount:content.packetCount,
     lossless:content.full,passes:!problems.length,reasons:problems,
-    weightedLoss:whole.paired?weighted:null,comparison};
+    weightedLoss:whole.paired?weighted:null,comparison,
+    ...(supportInfo?{support:supportInfo}:{})};
 }
 
-export function choose(raster:Raster,profiles:NamedProfile[],budget:number,maximum:Partial<Limits>={}) {
+export function choose(raster:Raster,profiles:NamedProfile[],budget:number,maximum:Partial<Limits>={},
+  calibration:Calibration|null=null) {
   guard(profiles.length>0 && profiles.length<=12,'需要一至十二个待复核的配置');
   integer(budget,1,maxArchiveBytes,'budget');
+  if(calibration) {
+    guard(calibration.depth===raster.depth,'标定位深与图像不一致');
+  }
   const names=new Set<string>();
   for(const profile of profiles) {
     tag(profile.name,'配置');
@@ -88,7 +118,7 @@ export function choose(raster:Raster,profiles:NamedProfile[],budget:number,maxim
   const couldNotEncode:{name:string;reason:string}[]=[];
   for(const profile of profiles) {
     try {
-      valid.push(grade(raster,profile,budget,bounds));
+      valid.push(grade(raster,profile,budget,bounds,calibration));
     } catch(error) {
       if(!(error instanceof Error) || !error.message.startsWith('字节额度无法容纳')) {
         throw error;
@@ -99,5 +129,8 @@ export function choose(raster:Raster,profiles:NamedProfile[],budget:number,maxim
   valid.sort((a,b)=>Number(b.passes)-Number(a.passes)
     || (a.weightedLoss??Infinity)-(b.weightedLoss??Infinity)
     || a.actualBytes-b.actualBytes || a.name.localeCompare(b.name,'en'));
-  return {budget,limits:bounds,recommended:valid.find(trial=>trial.passes)?.name??null,trials:valid,couldNotEncode};
+  const ref:CalibrationRef|null=calibration?
+    {id:calibration.id,version:calibration.version,sha256:calibration.sha256}:null;
+  return {budget,limits:bounds,calibration:ref,recommended:valid.find(trial=>trial.passes)?.name??null,
+    trials:valid,couldNotEncode};
 }

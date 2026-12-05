@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { guard, InputError, integer, object, parseRaster, plain, rect, tag } from './raster.js';
 import { layerOffsets, maxArchiveBytes, readProfile, unpack } from './codec/archive.js';
-import { decode } from './codec/decode.js';
+import { decode, fromArchive } from './codec/decode.js';
 import { encode } from './codec/schedule.js';
 import { atomic, Catalog, smallFile } from './review/catalog.js';
 import { choose } from './review/profile.js';
@@ -14,17 +14,19 @@ import { applyMask, emitPgm, importPgm } from './review/pgm.js';
 import { errorZones } from './review/residual.js';
 import { compare } from './review/quality.js';
 import { distribute,readShots } from './review/contact.js';
+import { CalibrationStore } from './review/calibration.js';
+import { attachPrevious, compressionDelta, pairReview, type PairSide } from './review/pair.js';
 
 const maxJson=40*1024*1024;
 const commands={
-  pack:'--image FILE --out FILE [--levels N --block N --budget BYTES]',
+  pack:'--image FILE --out FILE [--levels N --block N --budget BYTES --calibration ID:VERSION --store DIR]',
   decode:'--archive FILE [--packets N --out FILE]',
   inspect:'--archive FILE [--rect X,Y,W,H]',
   preview:'--archive FILE --rect X,Y,W,H [--packets N --out FILE]',
   quality:'--image FILE --archive FILE [--packets N]',
   progress:'--image FILE --archive FILE --stages N,N',
   spectrum:'--image FILE [--levels N --block N]',
-  profiles:'--image FILE --config FILE --budget BYTES',
+  profiles:'--image FILE --config FILE --budget BYTES [--calibration ID:VERSION --store DIR]',
   distribute:'--shots FILE --out FILE --budget BYTES [--levels N --block N]',
   extract:'--bundle FILE --offset N --length N --out FILE',
   trim:'--archive FILE --packets N --out FILE',
@@ -38,6 +40,10 @@ const commands={
   residual:'--image FILE --archive FILE [--threshold N --minimum N --limit N --diagonal 0|1]',
   atlas:'--image FILE --archive FILE --out FILE --mask FILE [--edge N]',
   coverage:'--archive FILE',
+  'cal-import':'--store DIR --file FILE',
+  'cal-list':'--store DIR',
+  'cal-show':'--store DIR --id ID --version V',
+  pair:'--left FILE --right FILE [--store DIR --left-image FILE --right-image FILE --expect FILE]',
 };
 
 class Args {
@@ -49,7 +55,7 @@ class Args {
     for(let i=1;i<raw.length;i+=2) {
       const label=raw[i];
       const value=raw[i+1];
-      guard(/^--[a-z]+$/.test(label) && typeof value==='string' && value.length>0 &&
+      guard(/^--[a-z]+(?:-[a-z]+)*$/.test(label) && typeof value==='string' && value.length>0 &&
         !value.startsWith('--') && !this.options.has(label),'选项缺少值或重复 '+label);
       this.options.set(label,value);
     }
@@ -143,6 +149,43 @@ function profileConfig(path:string) {
   return {profiles,bounds};
 }
 
+function calibrationSpec(args:Args,depth:number) {
+  const spec=args.take('--calibration','');
+  const store=args.take('--store','');
+  guard(!spec && !store || spec.length>0 && store.length>0,'--calibration 与 --store 需要同时提供');
+  if(!spec) {
+    return null;
+  }
+  const parts=spec.split(':');
+  guard(parts.length===2,'标定需要 ID:VERSION 形式');
+  const calibration=new CalibrationStore(store).get(tag(parts[0],'标定'),tag(parts[1],'标定版本'));
+  guard(calibration.depth===depth,'标定位深与画格不一致');
+  return calibration;
+}
+
+function pairSide(bytes:Uint8Array,imagePath:string,store:CalibrationStore) {
+  const archive=unpack(bytes);
+  const binding=archive.header.calibration;
+  guard(binding,'画格未绑定标定，无法成对复核');
+  const calibration=store.resolve(binding);
+  guard(calibration.depth===archive.header.depth,'标定位深与画格不一致');
+  const decoded=fromArchive(archive);
+  if(imagePath) {
+    const original=parseRaster(json(imagePath));
+    guard(original.width===decoded.raster.width && original.height===decoded.raster.height &&
+      original.depth===decoded.raster.depth,'原图与封装的尺寸或位深不一致');
+    guard(original.valid.every((value,i)=>value===decoded.raster.valid[i]),'原图与封装的有效像素不一致');
+    const {error,max}=compressionDelta(original,decoded.raster,calibration);
+    const side:PairSide={raster:decoded.raster,calibration,compression:'measured',
+      compressionError:error,compressionMax:max};
+    return side;
+  }
+  const complete=decoded.unfinishedBlocks===0;
+  return {raster:decoded.raster,calibration,
+    compression:complete?'none':'unknown',compressionError:null,
+    compressionMax:complete?0:null} as PairSide;
+}
+
 export function run(raw:string[]):unknown {
   const args=new Args(raw);
   switch(args.command) {
@@ -155,11 +198,13 @@ export function run(raw:string[]):unknown {
       const configuration=profile(args);
       const out=args.take('--out');
       const budget=args.number('--budget');
+      const binding=calibrationSpec(args,image.depth);
       args.done();
-      const result=encode(image,configuration,budget);
+      const result=encode(image,configuration,budget,false,binding??undefined);
       atomic(out,result.bytes);
       return {output:out,bytes:result.bytes.length,packets:result.packetCount,
-        headerBytes:result.headerBytes,untouchedBlocks:result.untouched,lossless:result.full};
+        headerBytes:result.headerBytes,untouchedBlocks:result.untouched,lossless:result.full,
+        calibration:binding?{id:binding.id,version:binding.version,sha256:binding.sha256}:null};
     }
     case 'decode': {
       const data=archive(args);
@@ -256,8 +301,9 @@ export function run(raw:string[]):unknown {
       const image=raster(args);
       const options=profileConfig(args.take('--config'));
       const budget=args.needed('--budget');
+      const calibration=calibrationSpec(args,image.depth);
       args.done();
-      return choose(image,options.profiles,budget,options.bounds);
+      return choose(image,options.profiles,budget,options.bounds,calibration);
     }
     case 'distribute': {
       const shots=readShots(json(args.take('--shots')));
@@ -322,6 +368,59 @@ export function run(raw:string[]):unknown {
         return {recovered:directory.recover()};
       }
       return directory.audit();
+    }
+    case 'cal-import': {
+      const store=new CalibrationStore(args.take('--store'));
+      const document=json(args.take('--file'));
+      args.done();
+      const entry=store.import(document);
+      return {id:entry.id,version:entry.version,sha256:entry.sha256,depth:entry.depth,
+        segments:entry.segments,importedAt:entry.importedAt};
+    }
+    case 'cal-list': {
+      const store=new CalibrationStore(args.take('--store'));
+      args.done();
+      return {calibrations:store.list()};
+    }
+    case 'cal-show': {
+      const store=new CalibrationStore(args.take('--store'));
+      const id=args.take('--id');
+      const version=args.take('--version');
+      args.done();
+      const calibration=store.get(tag(id,'标定'),tag(version,'标定版本'));
+      return {...calibration,segments:calibration.segments.map(seg=>{
+        const base={from:seg.from,to:seg.to,kind:seg.kind};
+        if(seg.kind==='measured') {
+          return {...base,brightness:[seg.low,seg.high],uncertainty:seg.uncertainty};
+        }
+        if(seg.kind==='estimated') {
+          return {...base,brightness:[seg.low,seg.high]};
+        }
+        if(seg.kind==='saturated') {
+          return {...base,brightnessFloor:seg.floor};
+        }
+        return base;
+      })};
+    }
+    case 'pair': {
+      const leftBytes=smallFile(args.take('--left'),maxArchiveBytes);
+      const rightBytes=smallFile(args.take('--right'),maxArchiveBytes);
+      const storeDir=args.take('--store','');
+      const leftImage=args.take('--left-image','');
+      const rightImage=args.take('--right-image','');
+      const expect=args.take('--expect','');
+      args.done();
+      const leftBound=unpack(leftBytes).header.calibration!==undefined;
+      const rightBound=unpack(rightBytes).header.calibration!==undefined;
+      if(!leftBound && !rightBound) {
+        const comparison=compare(decode(leftBytes).raster,decode(rightBytes).raster);
+        return {mode:'raw',note:'两幅画格均未绑定标定，按存储灰度直接比较',comparison};
+      }
+      guard(leftBound && rightBound,'只有一幅画格绑定了标定，无法成对复核');
+      guard(storeDir.length>0,'画格绑定了标定，需要 --store 指定标定库');
+      const store=new CalibrationStore(storeDir);
+      const report=pairReview(pairSide(leftBytes,leftImage,store),pairSide(rightBytes,rightImage,store));
+      return expect?attachPrevious(report,json(expect)):report;
     }
     default:
       throw new InputError('无法识别命令 '+args.command);

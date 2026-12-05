@@ -4,7 +4,7 @@ import { layout, transform } from '../transform/lifting.js';
 import { cursors, partition, summarize, topBit, type Block, type BlockSummary } from '../transform/blocks.js';
 import { fillValues } from '../raster.js';
 import { Bytes } from './bits.js';
-import { maxArchiveBytes, maxPackets, prefix, readProfile, wire, type Profile } from './archive.js';
+import { maxArchiveBytes, maxPackets, prefix, readProfile, wire, type CalibrationBinding, type Profile } from './archive.js';
 import { encodePlane, maxPlane } from './planes.js';
 
 interface Pending {
@@ -101,10 +101,11 @@ export interface Encoded {
   receipts:PacketReceipt[];
 }
 
-export function encode(raster:Raster,configuration:Profile,budget=maxArchiveBytes,record=false):Encoded {
+export function encode(raster:Raster,configuration:Profile,budget=maxArchiveBytes,record=false,
+  binding?:CalibrationBinding):Encoded {
   const profile=readProfile(configuration);
   integer(budget,1,maxArchiveBytes,'budget');
-  const begin=prefix(raster,profile);
+  const begin=prefix(raster,profile,binding);
   guard(begin.length<=budget,'字节额度无法容纳有效像素和配置');
   const plan=layout(raster.width,raster.height,profile.levels);
   const values=transform(fillValues(raster),plan);

@@ -1,6 +1,6 @@
 
 import { ByteReader, Bytes, crc32 } from './bits.js';
-import { dimensions, guard, imageMask, integer, maskGrid, object, parseRegions, type Priority, type Raster } from '../raster.js';
+import { dimensions, guard, imageMask, integer, maskGrid, object, parseRegions, tag, type Priority, type Raster } from '../raster.js';
 import { maxPlane } from './planes.js';
 
 export interface Profile {
@@ -8,11 +8,18 @@ export interface Profile {
   block:number;
 }
 
+export interface CalibrationBinding {
+  id:string;
+  version:string;
+  sha256:string;
+}
+
 export interface Header extends Profile {
   width:number;
   height:number;
   depth:number;
   regions:Priority[];
+  calibration?:CalibrationBinding;
 }
 
 export interface Packet {
@@ -42,6 +49,13 @@ export function readProfile(value:unknown):Profile {
   return {levels:integer(row.levels,1,6,'levels'),block:integer(row.block,4,64,'block')};
 }
 
+export function readBinding(value:unknown):CalibrationBinding {
+  const row=object(value,'标定绑定');
+  const sha256=row.sha256;
+  guard(typeof sha256==='string' && /^[a-f0-9]{64}$/.test(sha256),'标定摘要格式无效');
+  return {id:tag(row.id,'标定'),version:tag(row.version,'标定版本'),sha256};
+}
+
 function readHeader(raw:Uint8Array):Header {
   let value:unknown;
   try {
@@ -52,12 +66,16 @@ function readHeader(raw:Uint8Array):Header {
   const row=object(value,'封装头');
   const size=dimensions(row.width,row.height,row.depth);
   const profile=readProfile(row);
-  return {...size,...profile,regions:parseRegions(row.regions,size.width,size.height)};
+  const calibration=row.calibration===undefined?undefined:readBinding(row.calibration);
+  return {...size,...profile,regions:parseRegions(row.regions,size.width,size.height),calibration};
 }
 
-export function prefix(raster:Raster,settings:Profile):Uint8Array {
+export function prefix(raster:Raster,settings:Profile,binding?:CalibrationBinding):Uint8Array {
   const {width,height,depth,regions}=raster;
   const fields:Header={width,height,depth,...settings,regions};
+  if(binding) {
+    fields.calibration=readBinding(binding);
+  }
   const header=encoder.encode(JSON.stringify(fields));
   const mask=imageMask(raster);
   const body=new Bytes();
